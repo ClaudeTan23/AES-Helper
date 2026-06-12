@@ -8,11 +8,12 @@ using Serilog;
 
 namespace AES_Helper
 {
-    /// <summary>
-    /// Interaction logic for MainWindow.xaml
-    /// </summary>
     public partial class MainWindow : Window
     {
+        private const int SaltSize = 16;
+        private const int KeySize = 32;       // 256-bit AES
+        private const int Iterations = 100000;
+
         public MainWindow()
         {
             InitializeComponent();
@@ -30,15 +31,21 @@ namespace AES_Helper
 
         private void Submit_Click(object sender, RoutedEventArgs e)
         {
-            string plainText = txtPlaintext.Text.Trim();
+            string input = txtPlaintext.Text.Trim();
             string secretKey = txtSecretKey.Text.Trim();
             string mode = ((ComboBoxItem)cmbMode.SelectedItem).Content.ToString();
 
+            rtbOutput.Document.Blocks.Clear();
+
+            if (string.IsNullOrWhiteSpace(secretKey))
+            {
+                MessageBox.Show("Secret Key cannot be empty.");
+                return;
+            }
+
             if (mode == "Encrypt")
             {
-                var result = Encrypt(plainText, secretKey);
-
-                rtbOutput.Document.Blocks.Clear();
+                var result = Encrypt(input, secretKey);
 
                 if (!result.success)
                 {
@@ -48,11 +55,9 @@ namespace AES_Helper
 
                 rtbOutput.AppendText(result.EncryptedData);
             }
-            else if (mode == "Decrypt")
+            else
             {
-                var result = Decrypt(plainText, secretKey);
-
-                rtbOutput.Document.Blocks.Clear();
+                var result = Decrypt(input, secretKey);
 
                 if (!result.success)
                 {
@@ -64,20 +69,53 @@ namespace AES_Helper
             }
         }
 
-        private (bool success, string EncryptedData) Encrypt(string plainText, string key)
+        private (bool success, string EncryptedData) Encrypt(string plainText, string password)
         {
             try
             {
-                var aes = Aes.Create();
-                aes.Key = SHA256.Create().ComputeHash(Encoding.UTF8.GetBytes(key));
-                aes.GenerateIV();
+                // Generate random salt
+                byte[] salt = new byte[SaltSize];
+                byte[] key;
+                byte[] iv;
+                byte[] cipherText;
 
-                var encryptor = aes.CreateEncryptor();
+                using (var rng = RandomNumberGenerator.Create())
+                {
+                    rng.GetBytes(salt);
+                }
 
-                byte[] inputBytes = Encoding.UTF8.GetBytes(plainText);
-                byte[] cipherText = encryptor.TransformFinalBlock(inputBytes, 0, inputBytes.Length);
+                using (var pbkdf2 = new Rfc2898DeriveBytes(
+                    password,
+                    salt,
+                    Iterations,
+                    HashAlgorithmName.SHA256))
+                {
+                    key = pbkdf2.GetBytes(KeySize);
+                }
 
-                byte[] result = aes.IV.Concat(cipherText).ToArray();
+                using (var aes = Aes.Create())
+                {
+                    aes.Key = key;
+                    aes.GenerateIV();
+
+                    iv = aes.IV;
+
+                    using (var encryptor = aes.CreateEncryptor())
+                    {
+                        byte[] inputBytes = Encoding.UTF8.GetBytes(plainText);
+
+                        cipherText = encryptor.TransformFinalBlock(
+                            inputBytes,
+                            0,
+                            inputBytes.Length);
+                    }
+                }
+
+                // Store Salt + IV + CipherText
+                byte[] result = salt
+                    .Concat(iv)
+                    .Concat(cipherText)
+                    .ToArray();
 
                 Log.Information("Encryption successful. PlainTextLength={PlainTextLength}", plainText.Length);
 
@@ -85,45 +123,84 @@ namespace AES_Helper
             }
             catch (Exception ex)
             {
-                string msg = $"Failed to encrypt data. Error: {ex.Message}";
-
                 Log.Error(ex, "Encryption failed. PlainTextLength={PlainTextLength}", plainText?.Length);
 
-                return (false, msg);
+                return (false, $"Failed to encrypt data. Error: {ex.Message}");
             }
         }
 
-        private (bool success, string DecryptedData) Decrypt(string cipherText, string key)
+        private (bool success, string DecryptedData) Decrypt(string cipherText, string password)
         {
             try
             {
                 byte[] fullCipher = Convert.FromBase64String(cipherText);
+                byte[] key;
+                string decryptedText;
 
-                var aes = Aes.Create();
-                aes.Key = SHA256.Create().ComputeHash(Encoding.UTF8.GetBytes(key));
+                // Salt(16) + IV(16) minimum
+                if (fullCipher.Length < 32)
+                {
+                    return (false, $"Invalid encrypted data, {cipherText}");
+                }
 
-                byte[] iv = fullCipher.Take(16).ToArray();
-                byte[] cipher = fullCipher.Skip(16).ToArray();
+                byte[] salt = fullCipher
+                    .Take(SaltSize)
+                    .ToArray();
 
-                aes.IV = iv;
+                byte[] iv = fullCipher
+                    .Skip(SaltSize)
+                    .Take(16)
+                    .ToArray();
 
-                var decryptor = aes.CreateDecryptor();
+                byte[] cipher = fullCipher
+                    .Skip(SaltSize + 16)
+                    .ToArray();
 
-                byte[] decrypted = decryptor.TransformFinalBlock(cipher, 0, cipher.Length);
+                using (var pbkdf2 = new Rfc2898DeriveBytes(
+                    password,
+                    salt,
+                    Iterations,
+                    HashAlgorithmName.SHA256))
+                {
+                    key = pbkdf2.GetBytes(KeySize);
+                }
 
-                string decryptedText = Encoding.UTF8.GetString(decrypted);
+                using (var aes = Aes.Create())
+                {
+                    aes.Key = key;
+                    aes.IV = iv;
+
+                    using (var decryptor = aes.CreateDecryptor())
+                    {
+                        byte[] decrypted =
+                            decryptor.TransformFinalBlock(
+                                cipher,
+                                0,
+                                cipher.Length);
+
+                        decryptedText = Encoding.UTF8.GetString(decrypted);
+                    }
+                }
 
                 Log.Information("Decryption successful. CipherLength={CipherLength}", cipherText.Length);
 
                 return (true, decryptedText);
             }
+            catch (CryptographicException)
+            {
+                Log.Warning("Decryption failed due to invalid password or corrupted data.");
+
+                return (false, "Invalid password or corrupted encrypted data.");
+            }
+            catch (FormatException)
+            {
+                return (false, "Input is not a valid Base64 encrypted string.");
+            }
             catch (Exception ex)
             {
-                string msg = $"Failed to decrypt data. Error: {ex.Message}";
-
                 Log.Error(ex, "Decryption failed. CipherLength={CipherLength}", cipherText?.Length);
 
-                return (false, msg);
+                return (false, $"Failed to decrypt data. Error: {ex.Message}");
             }
         }
 
